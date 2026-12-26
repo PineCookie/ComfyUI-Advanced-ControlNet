@@ -86,6 +86,7 @@ class VACEControlNetAnima(nn.Module):
     ):
         super().__init__()
         self.latent_channels = latent_channels
+        self.num_blocks = num_blocks
         self.concat_padding_mask = concat_padding_mask
 
         # base block indices that receive a hint, in control block order
@@ -93,6 +94,9 @@ class VACEControlNetAnima(nn.Module):
             self.control_layers = list(range(0, num_blocks, vace_block_every_n))
         else:  # "first_n"
             self.control_layers = list(range(max(1, num_blocks // vace_block_every_n)))
+
+        # Anima-Remap rewrites both public attributes on a shallow copy.
+        self.control_layers_mapping = {layer: i for i, layer in enumerate(self.control_layers)}
 
         # +1 for the padding-mask channel the base x_embedder also receives
         self.control_embedder = PatchEmbed(
