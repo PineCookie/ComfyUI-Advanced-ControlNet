@@ -83,6 +83,16 @@ Loads a ControlNet model and converts it into an Advanced version that supports 
 ### Outputs
 - 🟪***CONTROL_NET***: loaded Advanced ControlNet
 
+## Anima VACE
+
+Place [Anima VACE Depth](https://huggingface.co/TaihoC/Anima-ControlNet-VACE-Depth) in `ComfyUI/models/controlnet`. Use **Load Advanced ControlNet Model** and **Apply Advanced ControlNet** with the depth image and the model's VAE.
+
+The injection blocks are selected at sampling time. No remap node is needed. For the 28-block Depth checkpoint, the targets are `[0, 7, 14, 21]` on Anima 2B, `[0, 10, 20, 31]` on 2.9B and `[0, 13, 26, 41]` on 3.8B.
+
+The 28-to-40 mapping follows [Gazingstars123's Anima 2.9B expansion manifest](https://huggingface.co/Gazingstars123/Anima-2.9B/blob/main/expand_manifest.json). For [lylogummy's Anima 3.8B](https://huggingface.co/lylogummy/Anima-3.8B), the 40-to-52 mapping matches [Anima-Remap's reconstruction from checkpoint weights](https://github.com/shin131002/ComfyUI-Anima-Remap/blob/main/mapping/expand_manifest_40_52.json). Block count alone cannot distinguish custom models with different insertion positions.
+
+Existing workflows can keep **Anima VACE ControlNet Remap**. If it changes the checkpoint's injection layers, those positions are used directly. Turning off `auto_remap` on that node passes through the original ControlNet, so built-in mapping still applies.
+
 ## Anima LLLite v2
 
 Place Anima LLLite v2 files in `ComfyUI/models/model_patches` and load them with **Load Anima LLLite Model**. The regular Advanced ControlNet loader also recognizes these models when they are placed in `ComfyUI/models/controlnet`.

@@ -23,6 +23,15 @@ from .utils import broadcast_image_to_extend, extend_to_batch_size
 # transformer_options is rebuilt for every model call, so hints never outlive a step.
 ANIMA_VACE_HINTS_KEY = "anima_vace_hints"
 
+# Positions retained from the previous model in each Anima expansion manifest.
+_ANIMA_28_TO_40 = tuple(i for i in range(40) if i not in (2, 5, 8, 11, 14, 17, 21, 24, 27, 30, 33, 36))
+_ANIMA_40_TO_52 = tuple(i for i in range(52) if i not in range(3, 48, 4))
+_ANIMA_EXPANSIONS = {
+    (28, 40): _ANIMA_28_TO_40,
+    (40, 52): _ANIMA_40_TO_52,
+    (28, 52): tuple(_ANIMA_40_TO_52[i] for i in _ANIMA_28_TO_40),
+}
+
 
 class VACEControlBlock(nn.Module):
     """A copy of the Anima DiT Block plus zero-conv projections. Block 0 fuses
@@ -96,6 +105,7 @@ class VACEControlNetAnima(nn.Module):
             self.control_layers = list(range(max(1, num_blocks // vace_block_every_n)))
 
         # Anima-Remap rewrites both public attributes on a shallow copy.
+        self._original_control_layers = tuple(self.control_layers)
         self.control_layers_mapping = {layer: i for i, layer in enumerate(self.control_layers)}
 
         # +1 for the padding-mask channel the base x_embedder also receives
@@ -246,6 +256,8 @@ class AnimaVACEAdvanced(ControlNetAdvanced):
         self.require_vae = True
         self._hook_handles = []
         self._dit_ref = None
+        self._dit_dtype = None
+        self._target_layers = {}
 
     def pre_run_advanced(self, model, percent_to_timestep_function):
         super().pre_run_advanced(model, percent_to_timestep_function)
@@ -259,15 +271,24 @@ class AnimaVACEAdvanced(ControlNetAdvanced):
                 f"the target model's diffusion_model is missing: {missing}. "
                 f"Is the ControlNet applied to an Anima (Cosmos Predict2) model?"
             )
-        if len(dit.blocks) <= self.vace.control_layers[-1]:
-            raise Exception(
-                f"{type(self).__name__} expects at least {self.vace.control_layers[-1] + 1} DiT blocks, but "
-                f"the target model only has {len(dit.blocks)}. Is the ControlNet applied to "
-                f"an Anima (Cosmos Predict2) model?"
-            )
+        source, target = self.vace.num_blocks, len(dit.blocks)
+        layers = tuple(self.vace.control_layers)
+        targets = layers
+        if source != target and layers == self.vace._original_control_layers:
+            mapping = _ANIMA_EXPANSIONS.get((source, target))
+            if mapping is None:
+                raise ValueError(f"Cannot map a {source}-block Anima VACE to a {target}-block DiT. "
+                                 "Use a matching model or a supported Anima expansion.")
+            targets = tuple(mapping[i] for i in layers)
+        if (len(targets) != len(self.vace.control_blocks) or len(set(targets)) != len(targets)
+                or any(i < 0 or i >= target for i in targets)):
+            raise ValueError(f"Invalid Anima VACE injection layers {targets} for a {target}-block DiT. "
+                             "Check the ControlNet remap and the connected model.")
+        self._target_layers = dict(zip(layers, targets))
+        self._dit_dtype = model.get_dtype_inference()
         self._dit_ref = dit
 
-        for base_idx in self.vace.control_layers:
+        for base_idx in self._target_layers.values():
             block = dit.blocks[base_idx]
 
             # ComfyUI skips control cleanup when sampling is interrupted, so a hook from
@@ -286,7 +307,7 @@ class AnimaVACEAdvanced(ControlNetAdvanced):
 
             handle = block.register_forward_hook(make_hook(base_idx), with_kwargs=True)
             block._acn_vace_hook = handle
-            self._hook_handles.append(handle)
+            self._hook_handles.append((block, handle))
 
     def get_control_advanced(self, x_noisy, t, cond, batched_number, transformer_options):
         control_prev = None
@@ -337,7 +358,7 @@ class AnimaVACEAdvanced(ControlNetAdvanced):
         # Build the control branch inputs with the DiT's own embedders, as _forward does.
         # get_control receives the raw x, while _apply_model passes calculate_input(t, x).
         dit = self._dit_ref
-        x_noisy = self.model_sampling_current.calculate_input(t, x_noisy)
+        x_noisy = self.model_sampling_current.calculate_input(t, x_noisy).to(self._dit_dtype)
         x_5d = x_noisy if x_noisy.ndim == 5 else x_noisy.unsqueeze(2)
 
         # Pad both latents to the patch grid like _forward, so the control tokens line up
@@ -374,7 +395,8 @@ class AnimaVACEAdvanced(ControlNetAdvanced):
         hint_mask = self._build_hint_mask(hints)
         # a stacked previous VACE control has already published its hints, so add to them
         published = transformer_options.setdefault(ANIMA_VACE_HINTS_KEY, {})
-        for ci, hint in hints.items():
+        for source_idx, hint in hints.items():
+            ci = self._target_layers[source_idx]
             if hint_mask is not None:
                 hint = hint * hint_mask
             hint = self._apply_hint_strengths(hint, batched_number) * self.strength
@@ -419,14 +441,14 @@ class AnimaVACEAdvanced(ControlNetAdvanced):
         return combined
 
     def cleanup_advanced(self):
-        for h in self._hook_handles:
+        for block, h in self._hook_handles:
             h.remove()
+            if getattr(block, "_acn_vace_hook", None) is h:
+                del block._acn_vace_hook
         self._hook_handles = []
-        if self._dit_ref is not None:
-            for base_idx in self.vace.control_layers:
-                block = self._dit_ref.blocks[base_idx]
-                if getattr(block, "_acn_vace_hook", None) is not None:
-                    del block._acn_vace_hook
+        self._target_layers = {}
+        self.cond_hint = None
+        self._dit_dtype = None
         self._dit_ref = None
         return super().cleanup_advanced()
 
